@@ -66,6 +66,59 @@ pub enum Error {
     },
     #[error("unknown injection strategy: {0}")]
     UnknownStrategy(String),
+    #[error(
+        "the strategy ImportTableHijack is not available: payload must export ordinal 1 (Detours import-table requirement): {0}"
+    )]
+    ImportOrdinal(#[source] ImportOrdinalError),
+}
+
+/// Why a payload's ordinal 1 export can't serve the import-table strategy.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum ImportOrdinalError {
+    #[error("the payload has no export directory")]
+    NoExportDirectory,
+    #[error("the export directory lies outside the image")]
+    DirectoryOutsideImage,
+    /// `reason` is pelite's own text for the failed read.
+    #[error("the {part} is unreadable: {reason}")]
+    Unreadable {
+        part: ExportPart,
+        reason: &'static str,
+    },
+    #[error("the ordinal base is {base}, so there is no ordinal 1")]
+    OrdinalBaseAboveOne { base: u32 },
+    #[error("ordinal 1 is past the {entries}-entry export address table (ordinal base {base})")]
+    OrdinalPastTable { base: u32, entries: usize },
+    #[error("ordinal 1 has an empty export address table entry")]
+    NotExported,
+    #[error("the ordinal 1 export at RVA {rva:#x} has no file data")]
+    NotFileBacked { rva: u32 },
+}
+
+/// The part of the payload's export data that a read failed on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ExportPart {
+    Image,
+    Directory,
+    AddressTable,
+    NamePointerTable,
+    OrdinalTable,
+    ForwarderName,
+}
+
+impl std::fmt::Display for ExportPart {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Image => "PE image",
+            Self::Directory => "export directory",
+            Self::AddressTable => "export address table",
+            Self::NamePointerTable => "export name pointer table",
+            Self::OrdinalTable => "export ordinal table",
+            Self::ForwarderName => "forwarder name",
+        })
+    }
 }
 
 impl Error {

@@ -4,7 +4,10 @@
 //! only fields stork uses.
 
 use super::layout::*;
-use crate::{Result, error::pe};
+use crate::{
+    Result,
+    error::{ExportPart, ImportOrdinalError, pe},
+};
 use pelite::{
     image::*,
     pe64::{Pe, PeFile},
@@ -26,6 +29,36 @@ pub(crate) struct Section {
     pub rva: u32,
     pub raw_size: u32,
     pub raw_offset: u32,
+}
+
+/// Map a pelite read failure to the export part it happened in, keeping pelite's text.
+fn unreadable(part: ExportPart) -> impl Fn(pelite::Error) -> ImportOrdinalError {
+    move |error| ImportOrdinalError::Unreadable {
+        part,
+        reason: error.to_str(),
+    }
+}
+
+/// The bytes of an export table of `count` entries of `entry_size` bytes, at any alignment.
+///
+/// A null RVA reads as an empty table, as pelite's `by()` treats it.
+fn export_table<'a>(
+    file: &PeFile<'a>,
+    rva: u32,
+    count: u32,
+    entry_size: usize,
+    part: ExportPart,
+) -> std::result::Result<&'a [u8], ImportOrdinalError> {
+    if rva == 0 {
+        return Ok(&[]);
+    }
+    let size = (count as usize)
+        .checked_mul(entry_size)
+        .ok_or(pelite::Error::Overflow)
+        .map_err(unreadable(part))?;
+    file.slice(rva, size, 1)
+        .and_then(|bytes| bytes.get(..size).ok_or(pelite::Error::Bounds))
+        .map_err(unreadable(part))
 }
 
 #[derive(Clone, Debug)]
@@ -179,31 +212,69 @@ impl Headers {
         Ok(())
     }
     /// Detours imports ordinal 1; do not silently choose another export.
-    pub(crate) fn import_ordinal(&self, b: &[u8]) -> Result<u16> {
+    ///
+    /// The export data is read by copy, with no alignment requirement. lld-link
+    /// packs the tables right after the DLL name, so they can start at 2-byte
+    /// aligned RVAs, and the Windows loader resolves them there. pelite's
+    /// `exports().by()` borrows them as `&[u32]` and refuses that layout.
+    pub(crate) fn import_ordinal(&self, b: &[u8]) -> std::result::Result<u16, ImportOrdinalError> {
         let d = self.directories[IMAGE_DIRECTORY_ENTRY_EXPORT];
         if d.rva == 0 || (d.size as usize) < size_of::<IMAGE_EXPORT_DIRECTORY>() {
-            return Err(pe("payload has no export directory"));
+            return Err(ImportOrdinalError::NoExportDirectory);
         }
-        self.image_range(d.rva, d.size as usize)?;
-        let file = PeFile::from_bytes(b).map_err(|e| pe(&format!("invalid PE layout: {e:?}")))?;
-        let exports = file
-            .exports()
-            .map_err(|e| pe(&format!("invalid export directory: {e:?}")))?;
-        if exports.image().Base > 1 {
-            return Err(pe("payload must export ordinal 1"));
+        self.image_range(d.rva, d.size as usize)
+            .map_err(|_| ImportOrdinalError::DirectoryOutsideImage)?;
+        let file = PeFile::from_bytes(b).map_err(unreadable(ExportPart::Image))?;
+        let directory: IMAGE_EXPORT_DIRECTORY = file
+            .derva_copy(d.rva)
+            .map_err(unreadable(ExportPart::Directory))?;
+        let base = directory.Base;
+        if base > 1 {
+            return Err(ImportOrdinalError::OrdinalBaseAboveOne { base });
         }
-        let by = exports
-            .by()
-            .map_err(|e| pe(&format!("invalid export tables: {e:?}")))?;
-        match by
-            .ordinal(1)
-            .map_err(|_| pe("payload must export ordinal 1"))?
-        {
-            pelite::pe64::exports::Export::Symbol(rva) => {
-                file.rva_to_file_offset(*rva)
-                    .map_err(|_| pe("payload export is not backed by file data"))?;
-            }
-            pelite::pe64::exports::Export::Forward(_) => {}
+        let functions = export_table(
+            &file,
+            directory.AddressOfFunctions,
+            directory.NumberOfFunctions,
+            size_of::<u32>(),
+            ExportPart::AddressTable,
+        )?;
+        // Only ordinal 1 is used, but name tables that run past the file still
+        // mark a broken payload.
+        export_table(
+            &file,
+            directory.AddressOfNames,
+            directory.NumberOfNames,
+            size_of::<u32>(),
+            ExportPart::NamePointerTable,
+        )?;
+        export_table(
+            &file,
+            directory.AddressOfNameOrdinals,
+            directory.NumberOfNames,
+            size_of::<u16>(),
+            ExportPart::OrdinalTable,
+        )?;
+        // Ordinals are biased by the base: ordinal 1 is entry 1 - base.
+        let index = (1 - base) as usize;
+        let entries = functions.len() / size_of::<u32>();
+        if index >= entries {
+            return Err(ImportOrdinalError::OrdinalPastTable { base, entries });
+        }
+        let rva = u32_at(functions, index * size_of::<u32>())
+            .map_err(|_| ImportOrdinalError::OrdinalPastTable { base, entries })?;
+        if rva == 0 {
+            return Err(ImportOrdinalError::NotExported);
+        }
+        // The PE format reads an entry inside the export directory's range as a
+        // forwarder string, not code.
+        let forwarded = rva >= d.rva && rva - d.rva < d.size;
+        if forwarded {
+            file.derva_c_str(rva)
+                .map_err(unreadable(ExportPart::ForwarderName))?;
+        } else {
+            file.rva_to_file_offset(rva)
+                .map_err(|_| ImportOrdinalError::NotFileBacked { rva })?;
         }
         Ok(1)
     }
