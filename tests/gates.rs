@@ -11,7 +11,7 @@ use std::path::PathBuf;
 use common::profile;
 use common::*;
 use serial_test::serial;
-use stork::{Error, Injector, LoaderState, Strategy, Target};
+use stork::{Error, Injector, LoaderState, Strategy, Target, error::ImportOrdinalError};
 
 fn payload_copy(name: &str) -> PathBuf {
     let fixtures = fixtures();
@@ -294,10 +294,20 @@ fn iat_rejects_managed_and_exportless_payloads() {
         "a managed image must be refused before mutation, got {result:?}"
     );
     let exportless = exportless_payload();
-    let result = unsafe { iat.inject(target, &exportless) };
+    let error = unsafe { iat.inject(target, &exportless) }
+        .expect_err("a payload without exports must be refused");
     assert!(
-        matches!(result, Err(Error::StrategyUnavailable { .. })),
-        "a payload without exports must be refused, got {result:?}"
+        matches!(
+            error,
+            Error::ImportOrdinal(ImportOrdinalError::NoExportDirectory)
+        ),
+        "the refusal must say the export directory is missing, got {error:?}"
+    );
+    assert!(
+        error.to_string().ends_with(
+            "ordinal 1 (Detours import-table requirement): the payload has no export directory"
+        ),
+        "the message must carry the reason, got {error}"
     );
     assert_untouched_and_runs(&child, &events);
 }

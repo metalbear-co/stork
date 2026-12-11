@@ -45,10 +45,7 @@ impl Payload {
     pub(crate) fn import_ordinal(&self) -> Result<u16> {
         self.headers
             .import_ordinal(&self.bytes)
-            .map_err(|_| Error::StrategyUnavailable {
-                strategy: Strategy::ImportTableHijack,
-                reason: "payload must export ordinal 1 (Detours import-table requirement)",
-            })
+            .map_err(Error::ImportOrdinal)
     }
 }
 

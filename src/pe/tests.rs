@@ -1,6 +1,9 @@
 use super::layout::{MAX_HEADERS, put16, put32};
 use super::*;
-use crate::Error;
+use crate::{
+    Error,
+    error::{ExportPart, ImportOrdinalError},
+};
 
 #[test]
 fn image_ranges_reject_overflow_and_preserve_end_boundaries() {
@@ -81,6 +84,83 @@ fn import_requires_ordinal_one() {
             assert_eq!(result.unwrap(), 1);
         }
     }
+}
+/// The file offset of `export_pe`'s export directory, at RVA 0x1000.
+const PACKED_DIRECTORY: usize = 0x800;
+/// The export layout lld-link writes: the directory, then the DLL name, then
+/// the address, name pointer and ordinal tables, packed with no padding.
+///
+/// The 10-byte DLL name leaves the address and name pointer tables at RVAs
+/// that are 2 mod 4, as in a Bazel-built mirrord layer. Ordinal 1 is a symbol
+/// at RVA 0x1300, outside the export directory, with file data behind it.
+fn packed_export_pe() -> Vec<u8> {
+    const DLL_NAME: &[u8] = b"stork.dll\0";
+    const EXPORT_NAME: &[u8] = b"stork_payload_marker\0";
+    const DIRECTORY: usize = PACKED_DIRECTORY;
+    let rva = |offset: usize| 0x1000 + (offset - DIRECTORY) as u32;
+    let mut b = export_pe(&[], 1, 0x200, false);
+    let name = DIRECTORY + 40;
+    let functions = name + DLL_NAME.len();
+    let names = functions + 4;
+    let ordinals = names + 4;
+    let export_name = ordinals + 2;
+    b[name..functions].copy_from_slice(DLL_NAME);
+    b[export_name..export_name + EXPORT_NAME.len()].copy_from_slice(EXPORT_NAME);
+    put32(&mut b, DIRECTORY + 12, rva(name));
+    put32(&mut b, DIRECTORY + 20, 1); // NumberOfFunctions
+    put32(&mut b, DIRECTORY + 24, 1); // NumberOfNames
+    put32(&mut b, DIRECTORY + 28, rva(functions));
+    put32(&mut b, DIRECTORY + 32, rva(names));
+    put32(&mut b, DIRECTORY + 36, rva(ordinals));
+    put32(&mut b, functions, 0x1300);
+    put32(&mut b, names, rva(export_name));
+    put16(&mut b, ordinals, 0);
+    b
+}
+/// lld-link can leave the export tables 2-byte aligned. The Windows loader
+/// resolves ordinal 1 there, so the import-table strategy must accept it too.
+#[test]
+fn import_ordinal_reads_export_tables_at_two_byte_aligned_rvas() {
+    let b = packed_export_pe();
+    let functions = u32_at(&b, PACKED_DIRECTORY + 28).expect("AddressOfFunctions");
+    let names = u32_at(&b, PACKED_DIRECTORY + 32).expect("AddressOfNames");
+    assert_eq!(
+        (functions % 4, names % 4),
+        (2, 2),
+        "the fixture must reproduce lld-link's packed layout"
+    );
+    let headers = Headers::parse(&b).expect("the packed fixture is a valid PE32+ DLL");
+    headers
+        .validate_file(&b)
+        .expect("the packed fixture has its file data");
+    assert_eq!(
+        headers
+            .import_ordinal(&b)
+            .expect("misaligned export tables are still readable"),
+        1,
+        "ordinal 1 is exported, so the import-table strategy can use it"
+    );
+}
+/// A table that runs past the file is reported with the table and pelite's own reason.
+#[test]
+fn import_ordinal_names_the_unreadable_table() {
+    let mut b = packed_export_pe();
+    // One million functions: the address table runs past the section's file data.
+    put32(&mut b, PACKED_DIRECTORY + 20, 1_000_000);
+    let headers = Headers::parse(&b).expect("the directory itself is still valid");
+    let error = headers
+        .import_ordinal(&b)
+        .expect_err("a truncated address table can't be read");
+    assert!(
+        matches!(
+            error,
+            ImportOrdinalError::Unreadable {
+                part: ExportPart::AddressTable,
+                reason: "bounds check failed",
+            }
+        ),
+        "the error must name the address table and keep pelite's reason, got {error:?}"
+    );
 }
 #[test]
 fn builder_offsets_and_nulls() {
