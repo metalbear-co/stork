@@ -17,8 +17,8 @@ permissions:
   contents: read
 
 env:
-  # The same toolchain mirrord builds this crate with (`PINNED_NIGHTLY` there).
-  RUST_TOOLCHAIN: nightly-2026-08-13
+  # The same toolchain mirrord builds this crate with (`rust-toolchain.toml` there).
+  RUST_TOOLCHAIN: 1.100.1
   # Real-target tests must run, not skip, when a tool is missing.
   STORK_REQUIRE_TOOLS: "1"
 
